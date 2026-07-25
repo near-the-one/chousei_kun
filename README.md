@@ -21,8 +21,8 @@ Discord上でゲームのボス討伐などの予定合わせを行うBotです�
 
 ```bash
 # 1. リポジトリをクローン
-git clone <リポジトリURL>
-cd Discord_ScheduleBot
+git clone https://github.com/near-the-one/chousei_kun.git
+cd chousei_kun
 
 # 2. 依存パッケージをインストール
 pip install -r requirements.txt
