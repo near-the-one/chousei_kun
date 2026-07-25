@@ -1,0 +1,15 @@
+# 機密情報（環境変数）
+.env
+.vscode
+
+# データベース（実データ含む）
+schedule_bot.db
+
+# ローカル起動スクリプト（個人のパスを含む）
+調整くん起動.bat
+
+# VS Code
+.vscode/
+
+# Claude Code ローカル設定
+.claude/settings.local.json
