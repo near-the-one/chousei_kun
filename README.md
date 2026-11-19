@@ -1,83 +1,181 @@
-# chousei_kun（調整くん）
+# シーズンくんボット (chousei_kun)
 
-Discord上でゲームのボス討伐などの予定合わせを行うBotです。
+Discord向け予定合わせ・総取り管理ボット
 
-## 機能
+## 主な機能
 
-- 木〜水曜の1週間を対象に、絵文字リアクションによる参加可否投票
-- 締切時刻に自動集計・日程確定
-- 締切1日前の自動リマインダー
-- 全員参加の日程がなければ、最有力候補を通知チャンネルに投げて確定操作
-- `/commit` で締切を待たずに即時集計
+- **予定合わせ機能**: 日時候補のスタンプ投票による自動集計
+- **総取り管理**: 総取り担当者のローテーション管理
+- **ドロップ管理**: 高額ドロップ品の登録・分配システム
+- **自動リマインド**: 締切1日前の自動催促
 
-## 環境構築
+## ディレクトリ構成
 
-### 必要条件
-
-- Python 3.11 以上
-- Discord Bot のトークン（[Discord Developer Portal](https://discord.com/developers/applications) で取得）
-
-### セットアップ
-
-```bash
-# 1. リポジトリをクローン
-git clone https://github.com/near-the-one/chousei_kun.git
-cd chousei_kun
-
-# 2. 依存パッケージをインストール
-pip install -r requirements.txt
-
-# 3. .env ファイルをコピーして編集（初回起動時に自動作成もされます）
-cp .env.example .env
+```
+chousei_kun_clean/
+├── chousei_kun.py      # メインボットコード
+├── README.md           # 本README
+├── CLAUDE.md           # 開発者向けガイド
+└── notes/              # Obsidianノート（開発記録等）
 ```
 
-### .env の設定項目
+## インストール・セットアップ
 
-| 項目 | 説明 |
-|---|---|
-| `DISCORD_TOKEN` | Botトークン |
-
-### 起動
+### 1. 依存パッケージのインストール
 
 ```bash
+pip install discord.py apscheduler python-dotenv
+```
+
+### 2. Discord Botの設定
+
+1. [Discord Developer Portal](https://discord.com/developers/applications) で Bot を作成
+2. **Privileged Gateway Intents** を有効化（メンバー一覧取得のため）
+3. **Bot Token** を取得
+4. `.env` ファイルを作成
+
+```env
+# .env
+DISCORD_TOKEN=ここにBotトークンを貼り付け
+```
+
+### 3. Botの招待
+
+適切な権限でサーバーに招待：
+```
+https://discord.com/oauth2/authorize?client_id=<BOT_ID>&scope=bot%20applications.commands&permissions=274877906944
+```
+
+## 更新手順
+
+### ⚠️ 重要：旧環境からの更新時の注意点
+
+#### 前提条件
+- 旧環境（旧var）で稼働中のDBを置き換える場合は**必ずバックアップ**を取ってください
+- Botの一時停止が必要な場合あり
+
+#### 更新手順
+
+```bash
+# 1. 現在のバージョン確認
+git pull origin main
+
+# 2. Botを停止（必要なら）
+# Ctrl+C で停止
+
+# 3. データベースのバックアップ
+cp schedule_bot.db schedule_bot.db.backup
+
+# 4. 最新コードのデプロイ
+git pull origin main
+
+# 5. Botの再起動
 python chousei_kun.py
 ```
 
-## 使い方
+#### データベース自動適合
 
-### 初期設定
-
-1. ボスごとにチャンネルを作成
-2. `/set_boss_name` でデフォルトのボス名を設定
-3. `/set_boss_time` でいつもの開始時間を設定（例: `21:00`）
-4. `/set_members` で催促対象のメンバーを登録
-5. （任意）`/set_announce_channel` で通知先チャンネルを設定
-
-### 予定合わせの開始
+本ボットは**自動スキーママイグレーション**を実装しています：
+- アップデート時に自動でDBスキーマを最新版に適合
+- 旧バージョンのDBでも問題なく動作
 
 ```
-/chousei 締切日時:6/1 16:40
+[DB] スキーマを vX → vY にマイグレーション中...
+[DB] スキーママイグレーション完了
 ```
 
-オプション:
-- `ボス名` — デフォルト名を上書きする場合
-- `時間指定` — 今週だけ時間を変更する場合
-- `対象日` — 対象週を指定する場合
+### 更新後の必須チェック
 
-### その他コマンド
+| チェック項目 | 手順 | 成功基準 |
+|--------------|------|----------|
+| 起動動作 | `python chousei_kun.py` | `✅ すべてのスケジュールチェックが完了し、Botが正常に起動しました！` |
+| スキーマ適合 | 起動ログ | `[DB] スキーマ...` メッセージが出る |
+| コマンド同期 | ディスコード | `/status` が選択肢に表示される |
+| データ確認 | `/status` | 登録メンバー・スケジュールが正しく表示される |
+
+## エラーハンドリング
+
+### 既知のエラーパターン
+
+| エラーコード | エラー種別 | 対処方法 |
+|--------------|------------|----------|
+| 40060 | Interaction has already been acknowledged | 同上 |
+| 10062 | Unknown interaction | 無視（48時間経過の永続View） |
+
+### エラー対策
+
+#### Unknown interaction (10062) への対処
+
+永続View（`timeout=None`）のボタンは**48時間後に期限切れ**になります：
+
+```
+# エラー発生時の対処
+1. 対象のチャンネルで /commit コマンドを再実行
+2. 新しい確定メッセージのボタンを使用
+3. 必要に応じて /set_members でメンバー再登録
+```
+
+#### データベースエラー
+
+```bash
+# マイグレーション失敗時の対処
+# 1. backupを復元
+cp schedule_bot.db.backup schedule_bot.db
+
+# 2. 手動でスキーマ修正
+sqlite3 schedule_bot.db < schema.sql
+```
+
+## 操作コマンド一覧
 
 | コマンド | 説明 |
-|---|---|
+|----------|------|
 | `/chousei` | 予定合わせを開始 |
-| `/commit` | 締切を待たずに即時集計 |
-| `/status` | 現在の登録情報と募集ステータスを確認 |
+| `/status` | チャンネル情報を表示 |
+| `/commit` | 締切無視で即時確定 |
+| `/set_boss_time` | デフォルト開始時間を設定 |
 | `/set_boss_name` | デフォルトボス名を設定 |
-| `/set_boss_time` | 開始時間を設定 |
-| `/set_members` | メンバーを登録 |
-| `/set_announce_channel` | 通知先チャンネルを設定（任意） |
+| `/set_announce_channel` | 通知先チャンネルを設定 |
+| `/set_members` | 催促対象メンバーを登録 |
+| `/set_total_raider` | 総取り担当者を設定 |
+| `/set_drop_channel` | ドロップ配布通知先を設定 |
+| `/add_drop_item` | ドロップ品を登録 |
+| `/drop_item_list` | 登録ドロップ品を表示 |
+| `/drop_status` | ドロップ管理状況を表示 |
+| `/remove_drop_item` | ドロップ品を削除 |
+| `/raider_cycle` | 総取りローテーションを表示 |
+| `/swap_raider` | 緊急時の総取り担当者入れ替え |
 
-## 仕組み
+## トラブルシューティング
 
-- データベース（SQLite）は初回起動時に自動生成されます
-- Bot再起動後も未完了のスケジュールを自動で再開します
-- 集計時に同一時刻の別ボス予定がある場合、重複を避けて次点候補を採用します
+### ボットが応答しない
+
+```bash
+# 1. ログ確認
+tail -f chousei_kun.py.log
+
+# 2. プロセス確認
+ps aux | grep chousei_kun
+
+# 3. ポート競合確認
+netstat -ano | findstr :discord
+```
+
+### スラッシュコマンドが表示されない
+
+1. Botに必要な権限が付与されているか確認
+2. サーバー内で `/sync` コマンドを手動で実行
+3. 24時間以上経過したら再度招待
+
+### データが消えている
+
+- DBファイル `schedule_bot.db` が存在するか確認
+- バックアップから復元可能か検討
+
+## ライセンス
+
+MIT License
+
+## 作者
+
+Claude Codeによる開発
