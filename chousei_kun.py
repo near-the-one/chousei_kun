@@ -4,6 +4,8 @@ import sqlite3
 import random
 import os
 import sys
+import tempfile
+import threading
 import discord
 from discord import app_commands
 from datetime import timedelta
@@ -12,8 +14,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DB_FILE = "schedule_bot.db"
-CURRENT_SCHEMA_VERSION = 3  # スキーマバージョン
+# 環境変数に応じてDBファイルを分離
+BOT_ENV = os.getenv("BOT_ENV", "production")  # production, backup, staging, local
+DB_FILE = f"schedule_bot_{BOT_ENV}.db"  # 環境別DB
+CURRENT_SCHEMA_VERSION = 5  # スキーマバージョン
+BOT_VERSION = "v3.0"  # ボットバージョン
+BOT_INSTANCE_ID = os.getenv("BOT_INSTANCE_ID", "default")  # インスタンス識別子
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 
@@ -26,6 +32,62 @@ if not TOKEN:
         sys.exit(1)
     print("[.env] DISCORD_TOKEN が設定されていません。")
     sys.exit(1)
+
+
+# --- プロセスロック機能 ---
+# Windows/Linux両方で動作するロック機構
+
+_lock_file = None
+_lock_acquired = False
+
+def acquire_lock():
+    """プロセスロックを確保（重複起動防止）"""
+    global _lock_file, _lock_acquired
+    try:
+        # 一時ディレクトリにロックファイルを作成
+        lock_path = os.path.join(tempfile.gettempdir(), f"chousei_kun_{BOT_ENV}.lock")
+        _lock_file = open(lock_path, "w")
+        _lock_file.write(f"{os.getpid()}\n{BOT_INSTANCE_ID}\n{BOT_VERSION}")
+        _lock_file.flush()
+        _lock_acquired = True
+        print(f"[LOCK] ロック取得成功: {BOT_ENV} (PID: {os.getpid()}, Instance: {BOT_INSTANCE_ID})")
+        return True
+    except Exception as e:
+        print(f"[LOCK] ロック取得失敗: {e}")
+        return False
+
+def release_lock():
+    """ロックを解放"""
+    global _lock_file, _lock_acquired
+    if _lock_file and _lock_acquired:
+        try:
+            _lock_file.close()
+            lock_path = os.path.join(tempfile.gettempdir(), f"chousei_kun_{BOT_ENV}.lock")
+            if os.path.exists(lock_path):
+                os.remove(lock_path)
+            print(f"[LOCK] ロック解放完了")
+        except Exception as e:
+            print(f"[LOCK] ロック解放エラー: {e}")
+        _lock_acquired = False
+
+
+# 競合検知関数
+def check_existing_instance():
+    """既存インスタンスが動いていないかチェック"""
+    lock_path = os.path.join(tempfile.gettempdir(), f"chousei_kun_{BOT_ENV}.lock")
+    if os.path.exists(lock_path):
+        try:
+            with open(lock_path, "r") as f:
+                content = f.read().strip()
+            lines = content.split("\n")
+            if len(lines) >= 2:
+                pid = lines[0]
+                instance_id = lines[1] if len(lines) > 1 else "unknown"
+                version = lines[2] if len(lines) > 2 else "unknown"
+                return f"PID:{pid}, Instance:{instance_id}, Version:{version}"
+        except Exception:
+            pass
+    return None
 
 
 def get_schema_version():
@@ -112,6 +174,24 @@ def migrate_schema():
             except sqlite3.OperationalError:
                 pass
 
+        # v4: distribution_groupsテーブル追加
+        if current_version < 4:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS distribution_groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel_id INTEGER NOT NULL,
+                    period_start TEXT NOT NULL,
+                    period_end TEXT NOT NULL,
+                    total_earnings INTEGER DEFAULT 0,
+                    distributed INTEGER DEFAULT 0,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            try:
+                cursor.execute("ALTER TABLE drop_earnings ADD COLUMN distribution_group_id INTEGER")
+            except sqlite3.OperationalError:
+                pass
+
         conn.commit()
         update_schema_version(CURRENT_SCHEMA_VERSION)
         print(f"[DB] スキーママイグレーション完了: v{current_version} → v{CURRENT_SCHEMA_VERSION}")
@@ -145,6 +225,8 @@ class MyClient(discord.Client):
         if not self.resume_done:
             self.resume_done = True
             self.scheduler.add_job(resume_tasks, 'date', run_date=datetime.datetime.now() + timedelta(seconds=3))
+        # バージョン情報ログ出力
+        print(f"[INFO] Bot起動: バージョン={BOT_VERSION}, スキーマ={get_schema_version()}, 環境={BOT_ENV}")
 
 client = MyClient()
 
@@ -239,7 +321,21 @@ def init_db():
             buyer_id INTEGER,
             is_internal_buy INTEGER DEFAULT 0,
             distributed INTEGER DEFAULT 0,
+            distribution_group_id INTEGER,
+            is_available INTEGER DEFAULT 0,
             created_at TEXT
+        )
+    """)
+
+    # confirmed_schedulesテーブル（v5）
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS confirmed_schedules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id INTEGER NOT NULL,
+            boss_name TEXT NOT NULL,
+            target_time TEXT NOT NULL,
+            confirmed_date TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
@@ -285,6 +381,33 @@ def update_remind_status(channel_id, status=1):
     cursor.execute("UPDATE schedules SET remind_sent = ? WHERE channel_id = ?", (status, channel_id))
     conn.commit()
     conn.close()
+
+# --- confirmed_schedules functions ---
+def save_confirmed_schedule(channel_id, boss_name, target_time, confirmed_date):
+    """確定されたスケジュールを保存"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO confirmed_schedules (channel_id, boss_name, target_time, confirmed_date)
+        VALUES (?, ?, ?, ?)
+    """, (channel_id, boss_name, target_time, confirmed_date))
+    conn.commit()
+    conn.close()
+
+def get_latest_confirmed_schedule(channel_id):
+    """チャンネルの最新確定スケジュールを取得"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT boss_name, target_time, confirmed_date
+        FROM confirmed_schedules
+        WHERE channel_id = ?
+        ORDER BY created_at DESC
+        LIMIT 1
+    """, (channel_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row
 
 def delete_schedule(channel_id):
     conn = sqlite3.connect(DB_FILE)
@@ -422,6 +545,70 @@ def get_drop_earnings_by_item(item_id):
     rows = cursor.fetchall()
     conn.close()
     return rows
+
+# --- distribution_groups関連関数 ---
+
+def save_distribution_group(channel_id, period_start, period_end, total_earnings=0):
+    """編成分配グループを作成"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO distribution_groups (channel_id, period_start, period_end, total_earnings)
+        VALUES (?, ?, ?, ?)
+    """, (channel_id, period_start, period_end, total_earnings))
+    group_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return group_id
+
+def get_distribution_group(channel_id):
+    """チャンネルの編成分配グループを取得"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, period_start, period_end, total_earnings, distributed, created_at
+        FROM distribution_groups WHERE channel_id = ?
+    """, (channel_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row
+
+def get_distribution_groups_by_channel(channel_id):
+    """チャンネルの全編成分配グループを取得"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, period_start, period_end, total_earnings, distributed, created_at
+        FROM distribution_groups WHERE channel_id = ? ORDER BY created_at DESC
+    """, (channel_id,))
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+def calculate_equal_share(group_id):
+    """編成分配グループの均等配分額を計算"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT dg.total_earnings, COUNT(m.user_id) as member_count
+        FROM distribution_groups dg
+        JOIN members m ON dg.channel_id = m.channel_id
+        WHERE dg.id = ?
+    """, (group_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if row and row[1] > 0:
+        return row[0] // row[1]
+    return 0
+
+# --- 機能競合検知関数 ---
+
+def check_version_conflict(expected_version):
+    """他のバージョンが稼働していないかチェック"""
+    current = get_schema_version()
+    if current != expected_version:
+        return f"他のバージョン（v{current}）が検知されました"
+    return None
 
 def calculate_next_raider(channel_id, current_raider_id):
     """次週の総取り担当者を計算（登録メンバー順番で）"""
@@ -778,8 +965,27 @@ async def status(interaction: discord.Interaction):
         # 登録されている高額ドロップ品
         items = get_drop_items(ch_id)
         if items:
-            item_names = "\n".join([f"• {item[2]}" for item in items])
+            # 説明がNoneの場合は品名を表示
+            item_names = "\n".join([f"• {item[1]}（{item[2] or '説明なし'}）" for item in items])
             embed.add_field(name="📦 登録ドロップ品", value=item_names, inline=False)
+
+        # 売れていないドロップ品（売れたかどうかを確認するため、drop_earningsのdistributed=0のもの）
+        conn2 = sqlite3.connect(DB_FILE)
+        cursor2 = conn2.cursor()
+        cursor2.execute("""
+            SELECT di.item_name, COUNT(de.id) as sold_count
+            FROM drop_items di
+            LEFT JOIN drop_earnings de ON di.id = de.item_id AND de.distributed = 0
+            WHERE di.channel_id = ?
+            GROUP BY di.id, di.item_name
+            HAVING sold_count = 0
+        """, (ch_id,))
+        unsold_items = cursor2.fetchall()
+        conn2.close()
+
+        if unsold_items:
+            unsold_names = "\n".join([f"• {item[0]}" for item in unsold_items])
+            embed.add_field(name="📦 売れていないドロップ品", value=unsold_names, inline=False)
 
     if not interaction.response.is_done():
         await interaction.response.send_message(embed=embed)
@@ -1028,8 +1234,290 @@ async def raider_cycle(interaction: discord.Interaction):
         await interaction.followup.send(embed=embed)
 
 
+# --- 分配チャンネル用ボタン ---
+
+class DropAvailabilityView(discord.ui.View):
+    """分配チャンネル用：ドロップ有無を問うボタン"""
+    def __init__(self, channel_id):
+        super().__init__(timeout=None)
+        self.channel_id = channel_id
+
+    @discord.ui.button(label="✅ ドロップあり", style=discord.ButtonStyle.success, custom_id="persistent_drop_available")
+    async def drop_available(self, interaction: discord.Interaction, button: discord.ui.Button):
+        items = get_drop_items(self.channel_id)
+        if not items:
+            await interaction.response.send_message("❌ 登録されているドロップ品がありません。", ephemeral=True)
+            return
+
+        # ドロップ品選択用モーダル
+        modal = DropSelectionModal(self.channel_id, items)
+        await interaction.response.send_modal(modal)
+
+    @discord.ui.button(label="❌ ドロップなし", style=discord.ButtonStyle.danger, custom_id="persistent_drop_unavailable")
+    async def drop_unavailable(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message("✅ 今回はドロップなしです。", ephemeral=True)
+
+
+class DropSelectionModal(discord.ui.Modal, title="ドロップ品選択"):
+    def __init__(self, channel_id, items):
+        super().__init__()
+        self.channel_id = channel_id
+        self.items = items
+
+        item_list = "\\n".join([f"{i[0]}. {i[1]}" for i in items])
+        self.item_input = discord.ui.TextInput(
+            label="ドロップ品番号を入力",
+            placeholder=item_list[:200] if item_list else "登録なし",
+            required=True,
+            max_length=10
+        )
+        self.add_item(self.item_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            item_id = int(self.item_input.value)
+            items_dict = {i[0]: i[1] for i in self.items}
+            if item_id not in items_dict:
+                await interaction.response.send_message("❌ 無効な番号です。", ephemeral=True)
+                return
+
+            await interaction.response.send_message(
+                f"📊 **【{items_dict[item_id]}】** が出ましたね！\\n"
+                "🔸 **「売れた」ボタン** で金額登録してください。",
+                view=SaleRegisterView(self.channel_id, item_id, items_dict[item_id]),
+                ephemeral=True
+            )
+        except ValueError:
+            await interaction.response.send_message("❌ 番号を入力してください。", ephemeral=True)
+
+
+class SaleRegisterView(discord.ui.View):
+    """売れた時の金額登録"""
+    def __init__(self, channel_id, item_id, item_name):
+        super().__init__(timeout=None)
+        self.channel_id = channel_id
+        self.item_id = item_id
+        self.item_name = item_name
+
+    @discord.ui.button(label="💰 売れた！", style=discord.ButtonStyle.primary, custom_id="persistent_sale_register")
+    async def register_sale(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            f"💰 **{self.item_name}** の売れた金額を入力：",
+            view=PriceInputView(self.channel_id, self.item_id, self.item_name)
+        )
+
+
+class PriceInputView(discord.ui.View):
+    """金額入力モーダル"""
+    def __init__(self, channel_id, item_id, item_name):
+        super().__init__(timeout=None)
+        self.channel_id = channel_id
+        self.item_id = item_id
+        self.item_name = item_name
+
+    @discord.ui.button(label="確定", style=discord.ButtonStyle.success, custom_id="persistent_price_confirm")
+    async def confirm_price(self, interaction: discord.Interaction, button: discord.ui.Button):
+        modal = PriceInputModal(self.channel_id, self.item_id, self.item_name)
+        await interaction.response.send_modal(modal)
+
+
+class PriceInputModal(discord.ui.Modal, title="販売金額入力"):
+    def __init__(self, channel_id, item_id, item_name):
+        super().__init__()
+        self.channel_id = channel_id
+        self.item_id = item_id
+        self.item_name = item_name
+        self.price_input = discord.ui.TextInput(
+            label="販売金額（円）",
+            placeholder="例: 50000",
+            required=True
+        )
+        self.add_item(self.price_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            price = int(self.price_input.value)
+        except ValueError:
+            await interaction.response.send_message("❌ 金額を数値で入力してください。", ephemeral=True)
+            return
+
+        # 金額の均等配布計算
+        members = get_registered_members(self.channel_id)
+        drop_info = get_drop_management(self.channel_id)
+        raider_id = drop_info[0] if drop_info else None
+
+        if raider_id and raider_id in members:
+            members = [m for m in members if m != raider_id]
+
+        if not members:
+            await interaction.response.send_message("❌ 配布対象メンバーがいません。", ephemeral=True)
+            return
+
+        per_person = price // max(1, len(members))
+        payer_mentions = " ".join([f"<@{p}>" for p in members])
+
+        await interaction.response.send_message(
+            f"📢 **【配布】**\n"
+            f"{self.item_name}売れました\n"
+            f"{payer_mentions}\n"
+            f"💰 販売金額: {price}円\n"
+            f"1人あたり: **{per_person}円**"
+        )
+
+        # データベース保存
+        save_drop_earning(
+            self.channel_id, self.item_id,
+            raider_id or interaction.author.id,
+            datetime.date.today().isoformat(),
+            price, "member",
+            is_internal_buy=False,
+            distribution_group_id=None
+        )
+
+
+# --- 編成分配関連コマンド ---
+
+@client.tree.command(name="setup_distribution", description="編成分配の設定を開始します")
+@app_commands.describe(開始日="例: 2024/01/01", 終了日="例: 2024/01/07")
+async def setup_distribution(interaction: discord.Interaction, 開始日: str, 終了日: str):
+    """編成分配グループを作成"""
+    try:
+        start = datetime.datetime.strptime(開始日, "%Y/%m/%d").date()
+        end = datetime.datetime.strptime(終了日, "%Y/%m/%d").date()
+    except ValueError:
+        await interaction.response.send_message("❌ 日付形式が正しくありません。「2024/01/01」のように入力してください。", ephemeral=True)
+        return
+
+    group_id = save_distribution_group(interaction.channel_id, start.isoformat(), end.isoformat())
+
+    members = get_registered_members(interaction.channel_id)
+    member_names = []
+    for m in members:
+        member = interaction.guild.get_member(m) if interaction.guild else None
+        name = member.display_name if member else f"ユーザー{m}"
+        member_names.append(name)
+
+    embed = discord.Embed(title="📦 編成分配設定完了", color=discord.Color.blue())
+    embed.add_field(name="配分配期間", value=f"{start.strftime('%Y/%m/%d')} 〜 {end.strftime('%Y/%m/%d')}", inline=False)
+    embed.add_field(name="編成メンバー", value="\n".join(member_names) if member_names else "未登録", inline=False)
+    embed.add_field(name="配分方式", value="均等配分", inline=True)
+    embed.add_field(name="グループID", value=str(group_id), inline=True)
+
+    if not interaction.response.is_done():
+        await interaction.response.send_message(embed=embed)
+    else:
+        await interaction.followup.send(embed=embed)
+
+
 @client.tree.command(name="chousei", description="予定合わせを開始します")
-@app_commands.describe(締切日時="例: 6/1 16:40", ボス名="省略するとDB登録名かチャンネル名", 時間指定="今週だけ時間変更する場合", 対象日="指定週(木〜水)を調整する場合")
+@app_commands.describe(締切日時="例: 6/ 1 16:40", ボス名="省略するとDB登録名かチャンネル名", 時間指定="今週だけ時間変更する場合", 対象日="指定週(木〜水)を調整する場合")
+async def chousei(interaction: discord.Interaction, 締切日時: str, ボス名: str = None, 時間指定: str = None, 対象日: str = None):
+    end_time = parse_deadline(締切日時)
+    if not end_time:
+        await interaction.response.send_message("❌ 締切日時の形式が正しくありません。「6/1 16:40」のように入力してください。", ephemeral=True)
+        return
+
+    ch_id = interaction.channel_id
+    db_time, db_boss_name, _ = get_boss_settings(ch_id)
+
+    display_boss_name = ボス名 if ボス名 else (db_boss_name if db_boss_name else interaction.channel.name)
+    target_time = 時間指定 if 時間指定 else db_time
+
+    if 時間指定 and not re.match(r"^\d{1,2}:\d{2}$", 時間指定):
+        await interaction.response.send_message("❌ 時間指定の形式が正しくありません。", ephemeral=True)
+        return
+
+    if 対象日:
+        base_date = parse_target_date(対象日)
+        if not base_date:
+            await interaction.response.send_message("❌ 対象日の形式が正しくありません。", ephemeral=True)
+            return
+        dates = get_thursday_to_wednesday_from_date(base_date)
+    else:
+        dates = get_next_thursday_to_wednesday()
+
+    if client.scheduler.get_job(f"end_{ch_id}"): client.scheduler.remove_job(f"end_{ch_id}")
+    if client.scheduler.get_job(f"remind_{ch_id}"): client.scheduler.remove_job(f"remind_{ch_id}")
+
+    date_strings = [f"{d.strftime('%m/%d')}({WEEKDAYS_JP[d.weekday()]})" for d in dates]
+
+    embed = discord.Embed(title=f"⚔️ 【{display_boss_name}】 予定合わせのお知らせ", color=discord.Color.red())
+    embed.add_field(name="⌛ 締切日時", value=end_time.strftime("%Y/%m/%d %H:%M"), inline=False)
+    embed.add_field(name="⏰ 予定時間帯", value=f"実施日の {target_time} 〜", inline=False)
+
+    date_text = "".join([f"{NUM_EMOJIS[i]} : {d_str}\n" for i, d_str in enumerate(date_strings)])
+    embed.add_field(name="候補日（木〜水）", value=date_text, inline=False)
+
+    registered_uids = get_registered_members(ch_id)
+    mentions_text = create_member_mentions(registered_uids, interaction.guild_id)
+
+    await interaction.response.send_message(embed=embed)
+    message = await interaction.original_response()
+
+    if mentions_text:
+        await interaction.channel.send(f"📢 対象メンバー：{mentions_text}\n予定の回答をお願いします！")
+
+    for i in range(len(date_strings)): await message.add_reaction(NUM_EMOJIS[i])
+    save_schedule(ch_id, message.id, end_time, date_strings, display_boss_name, target_time)
+
+    client.scheduler.add_job(aggregate_results, 'date', run_date=end_time, args=[ch_id, message.id, date_strings, display_boss_name, target_time], id=f"end_{ch_id}",replace_existing=True)
+    remind_time = end_time - timedelta(days=1)
+    if remind_time > datetime.datetime.now():
+        client.scheduler.add_job(remind_members, 'date', run_date=remind_time, args=[ch_id, message.id, date_strings, display_boss_name], id=f"remind_{ch_id}")
+
+
+@client.tree.command(name="distribute", description="編成の均等配分を計算して通知します")
+@app_commands.describe(品名="ドロップ品名", 金額="手取り金額", 買い手="member/external")
+async def distribute(interaction: discord.Interaction, 品名: str, 金額: int, 買い手: str = "member"):
+    """均等配分を計算して支払い情報を通知"""
+    ch_id = interaction.channel_id
+
+    # 編成分配グループを取得
+    group = get_distribution_group(ch_id)
+    if not group:
+        await interaction.response.send_message("❌ 編成分配の設定がありません。`/setup_distribution` を先に実行してください。", ephemeral=True)
+        return
+
+    # メンバーを取得
+    members = get_registered_members(ch_id)
+    if not members:
+        await interaction.response.send_message("❌ メンバーが登録されていません。", ephemeral=True)
+        return
+
+    # 均等配分額を計算（総取りは除外）
+    raider = get_drop_management(ch_id)
+    raider_id = raider[0] if raider else None
+
+    payers = [m for m in members if m != interaction.guild_id]  # @everyone除外
+    if raider_id and raider_id in payers:
+        payers.remove(raider_id)  # 総取りは支払わない
+
+    if not payers:
+        await interaction.response.send_message("❌ 支払い対象者がいません。", ephemeral=True)
+        return
+
+    share_amount = 金額 // len(payers)
+    total_shared = share_amount * len(payers)
+    difference = 金額 - total_shared  # 端数
+
+    # 支払い通知
+    payer_mentions = " ".join([f"<@{p}>" for p in payers])
+
+    embed = discord.Embed(title=f"📢 **【配分配信】{品名}**", color=discord.Color.gold())
+    embed.add_field(name="品名", value=品名, inline=False)
+    embed.add_field(name="手取り金額", value=f"{金額}円", inline=False)
+    embed.add_field(name="支払い方法", value=f"均等配分（{len(payers)}人）", inline=True)
+    embed.add_field(name="1人あたり", value=f"{share_amount}円", inline=True)
+    if difference > 0:
+        embed.add_field(name="端数処理", value=f"差額{difference}円は担当者が負担", inline=False)
+    embed.add_field(name="支払い対象", value=payer_mentions, inline=False)
+
+    if not interaction.response.is_done():
+        await interaction.response.send_message(embed=embed)
+    else:
+        await interaction.followup.send(embed=embed)
+
+
 async def chousei(interaction: discord.Interaction, 締切日時: str, ボス名: str = None, 時間指定: str = None, 対象日: str = None):
     end_time = parse_deadline(締切日時)
     if not end_time:
@@ -1083,6 +1571,29 @@ async def chousei(interaction: discord.Interaction, 締切日時: str, ボス名
     remind_time = end_time - timedelta(days=1)
     if remind_time > datetime.datetime.now():
         client.scheduler.add_job(remind_members, 'date', run_date=remind_time, args=[ch_id, message.id, date_strings, display_boss_name], id=f"remind_{ch_id}")
+
+@client.tree.command(name="bot_health", description="ボットのヘルスチェックを表示します")
+async def bot_health(interaction: discord.Interaction):
+    schema_ver = get_schema_version()
+    drop_info = get_drop_management(interaction.channel_id)
+
+    embed = discord.Embed(title="🩺 ボットヘルスチェック", color=discord.Color.green())
+    embed.add_field(name="ボットバージョン", value=BOT_VERSION, inline=True)
+    embed.add_field(name="スキーマバージョン", value=f"v{schema_ver}", inline=True)
+    embed.add_field(name="環境", value=BOT_ENV, inline=True)
+
+    if drop_info and drop_info[0]:
+        total_raider = interaction.guild.get_member(drop_info[0]) if interaction.guild else None
+        raider_name = total_raider.display_name if total_raider else f"ユーザー{drop_info[0]}"
+        embed.add_field(name="総取り担当", value=f"@{raider_name}", inline=True)
+    else:
+        embed.add_field(name="総取り担当", value="未設定", inline=True)
+
+    if not interaction.response.is_done():
+        await interaction.response.send_message(embed=embed)
+    else:
+        await interaction.followup.send(embed=embed)
+
 
 @client.tree.command(name="commit", description="締め切り日時を無視して、今すぐ集計・確定処理を行います")
 async def force_aggregate(interaction: discord.Interaction):
@@ -1170,17 +1681,22 @@ async def aggregate_results(channel_id, message_id, date_strings, boss_name, tar
         return
 
     registered_uids = get_registered_members(channel_id)
+    message_author_id = message.author.id  # メッセージ作成者をキャッシュ
 
     results = []
     for i, emoji in enumerate(NUM_EMOJIS[:len(date_strings)]):
         reaction = discord.utils.get(message.reactions, emoji=emoji)
         voted_users = []
+        vote_count = 0
         if reaction:
+            # スタンプをつけたユーザーを収集（Bot・メッセージ作成者は除外）
             async for u in reaction.users():
-                if not u.bot: voted_users.append(u.id)
+                if not u.bot and u.id != message_author_id:
+                    voted_users.append(u.id)
+            vote_count = len(voted_users)
         results.append({
             "date": date_strings[i],
-            "votes": len(voted_users),
+            "votes": vote_count,
             "users": voted_users,
             "index": i
         })
@@ -1206,6 +1722,7 @@ async def aggregate_results(channel_id, message_id, date_strings, boss_name, tar
 
     top_choices = [r for r in available_results if r["votes"] == max_votes]
 
+    # 全員参加チェック（あれば優先度をつける）
     all_present_choices = []
     for choice in top_choices:
         is_all_present = True
@@ -1220,6 +1737,7 @@ async def aggregate_results(channel_id, message_id, date_strings, boss_name, tar
     mentions_text = create_member_mentions(registered_uids, origin_channel.guild.id)
     member_line = f"👥 対象メンバー：{mentions_text}\n" if mentions_text else ""
 
+    # 全員参加の日程があれば確定、なければ最多スタンプ数の日程を確定
     if all_present_choices:
         final_choice = all_present_choices[0]
         delete_schedule(channel_id)
@@ -1269,26 +1787,54 @@ async def aggregate_results(channel_id, message_id, date_strings, boss_name, tar
         )
         return
 
-    def get_missing_names(choice):
-        missing = []
-        for uid in registered_uids:
-            if uid == origin_channel.guild.id: continue
-            if uid not in choice["users"]:
-                member_obj = origin_channel.guild.get_member(uid)
-                missing.append(member_obj.display_name if member_obj else f"不明なユーザー({uid})")
-        return "、".join(missing) if missing else "一部のメンバー"
+    # 最多スタンプの候補を確定
+    # top_choices が複数あれば最初の1つだけ自動確定
+    final_choice = top_choices[0]
+    delete_schedule(channel_id)
+    is_fallback = final_choice["date"] != results[0]["date"]
+    fallback_text = " ⚠️（他ボスと日時重複のため次点を採用）" if is_fallback else ""
 
+    raider_line_final = ""
+    if drop_info and drop_info[0]:
+        raider_member = origin_channel.guild.get_member(drop_info[0]) if origin_channel and origin_channel.guild else None
+        raider_name = raider_member.display_name if raider_member else f"ユーザー{drop_info[0]}"
+        if next_raider_id:
+            next_member = origin_channel.guild.get_member(next_raider_id) if origin_channel and origin_channel.guild else None
+            next_name = next_member.display_name if next_member else f"ユーザー{next_raider_id}"
+            raider_line_final = f"🎮 総取り担当: @{raider_name} (@{next_name})"
+        else:
+            raider_line_final = f"🎮 総取り担当: @{raider_name}"
+
+    await announce_channel.send(
+        f"🎉 **【日程確定のお知らせ】**\n"
+        f"**【 {boss_name} 】** の予定が以下の日時に確定しました！{fallback_text}\n\n"
+        f"⏰ 確定日時： **【 {final_choice['date']} {target_time} 】**\n"
+        f"📊 回答数： {final_choice['votes']}名\n"
+        f"{member_line}"
+        f"{raider_line_final}\n"
+        f"メンバーの皆さんは時間の確認と確保をお願いします！⚔️"
+    )
+    return
+
+    # ここへ来ることはない（安全のため残す）
     if len(top_choices) == 1:
-        final_choice = top_choices[0]
-        missing_names = get_missing_names(final_choice)
-        
-        view = ConfirmationView(channel_id, boss_name, target_time, final_choice, registered_uids)
-        await announce_channel.send(
+        view = MultiChoiceView(channel_id, boss_name, target_time, top_choices, registered_uids)
+        confirm_msg = await announce_channel.send(
             content=f"📢 {mentions_text}\n⚠️ **【確定保留：{boss_name}】**\n"
-                    f"最有力候補の **{final_choice['date']} {target_time}** は **[{missing_names}]** さんが参加できませんが、このまま確定しますか？",
+                    f"候補日: {', '.join([c['date'] for c in top_choices])}\n"
+                    f"日程を選択するか、抽選ボタンを押してください。",
             view=view
         )
     else:
+        view = MultiChoiceView(channel_id, boss_name, target_time, top_choices, registered_uids)
+        choices_text = "\n".join([f"・{c['date']} {target_time} (スタンプ:{c['votes']}個)" for c in top_choices])
+        confirm_msg = await announce_channel.send(
+            content=f"📢 {mentions_text}\n⚠️ **【確定保留・日程競合：{boss_name}】**\n"
+                    f"{choices_text}\n"
+                    f"日程を選択するか、抽選ボタンを押してください。",
+            view=view
+        )
+        # 複数の最適候補がある場合、抽選
         view = MultiChoiceView(channel_id, boss_name, target_time, top_choices, registered_uids)
         choices_text = "\n".join([f"・{c['date']} {target_time} (スタンプ:{c['votes']}個)" for c in top_choices])
         confirm_msg = await announce_channel.send(
@@ -1312,6 +1858,41 @@ async def aggregate_results(channel_id, message_id, date_strings, boss_name, tar
             f"\n🎮 **総取り報告** @:{raider_id if raider_id != origin_channel.guild.id else '担当者'}",
             view=report_view
         )
+    # --- 次週自動集計開始 ---
+    # 1. 確定されたスケジュールを保存（方法B）
+    save_confirmed_schedule(channel_id, boss_name, target_time, datetime.date.today().isoformat())
+    
+    # 2. 最新の確定スケジュールを取得（方法Aのため引き継ぎに使用）
+    latest_confirmed = get_latest_confirmed_schedule(channel_id)
+    effective_target_time = latest_confirmed[1] if latest_confirmed else target_time
+    
+    # 3. 次週の集計ジョブをスケジュール
+    next_week_base = datetime.date.today() + datetime.timedelta(weeks=1)
+    next_week_dates = get_thursday_to_wednesday_from_date(next_week_base)
+    next_week_deadline = datetime.datetime.combine(next_week_dates[-1], datetime.datetime.strptime(effective_target_time or "21:00", "%H:%M").time())
+    
+    next_week_date_strings = [f"{d.strftime('%m/%d')}({WEEKDAYS_JP[d.weekday()]})" for d in next_week_dates]
+
+    schedule_msg = (
+        f"🔁 **【次週予定合わせ】**\n"
+        f"次週（{next_week_base.strftime('%Y/%m/%d')}）からの予定合わせを自動で開始します。\n"
+        f"ボス: {boss_name}\n"
+        f"締切: {next_week_deadline.strftime('%Y/%m/%d %H:%M')}\n\n"
+        f"`/chousei` コマンドで手動調整も可能です。"
+    )
+    await announce_channel.send(schedule_msg)
+    
+    # 次週の集計ジョブをスケジュール
+    if not client.scheduler.get_job(f"end_{ch_id}_next"):
+        client.scheduler.add_job(
+            aggregate_results, 
+            'date', 
+            run_date=next_week_deadline,
+            args=[ch_id, 0, next_week_date_strings, boss_name, effective_target_time or "21:00"],
+            id=f"end_{ch_id}_next"
+        )
+
+
 
 
 # --- 総取り報告View ---
@@ -1372,7 +1953,7 @@ class DropSellModal(discord.ui.Modal, title="販売情報登録"):
         self.item_input = discord.ui.TextInput(
             label="品名（品目番号を入力）",
             placeholder=item_text[:200] if item_text else "登録なし",
-            style=discord.TextInputStyle.short,
+            style=discord.ui.TextInputStyle.short,
             required=True,
             max_length=100
         )
@@ -1381,7 +1962,6 @@ class DropSellModal(discord.ui.Modal, title="販売情報登録"):
         self.price = discord.ui.TextInput(
             label="手取り金額",
             placeholder="例: 50000",
-            style=discord.TextInputStyle.short,
             required=True
         )
         self.add_item(self.price)
@@ -1389,7 +1969,6 @@ class DropSellModal(discord.ui.Modal, title="販売情報登録"):
         self.buyer_type = discord.ui.TextInput(
             label="買い手種別",
             placeholder="external または member",
-            style=discord.TextInputStyle.short,
             required=True
         )
         self.add_item(self.buyer_type)
@@ -1397,7 +1976,6 @@ class DropSellModal(discord.ui.Modal, title="販売情報登録"):
         self.internal_buyer = discord.ui.TextInput(
             label="メンバー内買取の場合：買い手ユーザーID",
             placeholder="指定しない場合は空欄",
-            style=discord.TextInputStyle.short,
             required=False
         )
         self.add_item(self.internal_buyer)
@@ -1498,8 +2076,29 @@ async def on_app_command_error(interaction, error):
 
 if __name__ == "__main__":
     try:
+        # 競合検知
+        existing = check_existing_instance()
+        if existing:
+            print(f"[WARNING] 既存インスタンスが検出されました: {existing}")
+            print(f"[INFO] BOT_ENV={BOT_ENV} として起動しているか確認してください")
+
+        # ロック取得
+        if not acquire_lock():
+            print("[ERROR] ロック取得に失敗しました。すでに別のインスタンスが稼働している可能性があります。")
+            print("[INFO] 以前のインスタンスを停止するか、BOT_ENV環境変数を変更してください")
+            if existing:
+                print(f"       既存インスタンス: {existing}")
+            sys.exit(1)
+
+        print(f"[INFO] 起動情報: バージョン={BOT_VERSION}, 環境={BOT_ENV}, インスタンス={BOT_INSTANCE_ID}")
+        print(f"[INFO] DBファイル: {DB_FILE}")
+
         client.run(TOKEN)
+    except KeyboardInterrupt:
+        print("\n[INFO] 正終了しました")
     except Exception as e:
         print("===== FATAL ERROR =====")
         traceback.print_exc()
         print("=======================")
+    finally:
+        release_lock()
